@@ -224,7 +224,7 @@ class Clinica:
         for agenda in self.__agendas.values():
             if agenda.fecha != fecha:
                 continue
-            if not self.__se_solapan(
+            if not self.__hay_cruce_horarios(
                 inicio,
                 fin,
                 agenda.fecha_hora_inicio,
@@ -608,7 +608,7 @@ class Clinica:
         return self.buscar_cita(cita_id).resumen()
 
     @staticmethod
-    def __se_solapan(
+    def __hay_cruce_horarios(
         inicio_uno: datetime,
         fin_uno: datetime,
         inicio_dos: datetime,
@@ -662,6 +662,6 @@ class Clinica:
                 continue
             if medico_id is not None and cita.medico.id_persona != medico_id:
                 continue
-            if self.__se_solapan(inicio, fin, cita.fecha_hora, cita.hora_fin):
+            if self.__hay_cruce_horarios(inicio, fin, cita.fecha_hora, cita.hora_fin):
                 return True
         return False
