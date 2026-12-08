@@ -28,8 +28,11 @@ from errores import ErrorConflicto, ErrorNoEncontrado, ErrorReglaNegocio
 from dbconexion import Conexion
 from typing import Any, AsyncGenerator, List
 from Security.security import hash_password, verify_password
-
-HORAS_CONFIRMACION_OFERTA = 48
+from reasignacion import (
+    ReasignacionService,
+    crear_notificacion,
+    paciente_tiene_cita_activa,
+)
 
 logger = logging.getLogger("apiClinica")
 
@@ -75,46 +78,6 @@ def _leer_secreto_opcional(nombre: str) -> str | None:
             return f.read().strip()
     valor = os.getenv(nombre)
     return valor.strip() if valor else None
-
-
-def _crear_notificacion(
-    session: AsyncSession,
-    *,
-    id_paciente: int,
-    asunto: str,
-    mensaje: str,
-    tipo: str,
-    id_lista_espera: int | None = None,
-    email: str | None = None,
-) -> None:
-    session.add(
-        models.Notificaciones(
-            id_paciente=id_paciente,
-            id_lista_espera=id_lista_espera,
-            tipo=tipo,
-            canal="app",
-            destinatario=None,
-            asunto=asunto,
-            mensaje=mensaje,
-            estado="entregada",
-            fecha_envio=datetime.now(),
-            leida=False,
-        )
-    )
-    if email:
-        session.add(
-            models.Notificaciones(
-                id_paciente=id_paciente,
-                id_lista_espera=id_lista_espera,
-                tipo=tipo,
-                canal="email",
-                destinatario=email,
-                asunto=asunto,
-                mensaje=mensaje,
-                estado="pendiente",
-                leida=True,
-            )
-        )
 
 
 def _smtp_configurado() -> bool:
@@ -186,8 +149,9 @@ async def procesar_procesos_automaticos() -> dict[str, int]:
     nuevas = 0
     async with get_con().get_session() as session:
         async with session.begin():
-            expiradas, nuevas = await _expirar_ofertas(session)
-            nuevas += await _procesar_cupos_disponibles(session)
+            servicio = ReasignacionService(session)
+            expiradas, nuevas = await servicio.expirar_ofertas()
+            nuevas += await servicio.procesar_cupos_disponibles()
             await _enviar_notificaciones_pendientes(session)
     return {"ofertas_expiradas": expiradas, "nuevas_ofertas": nuevas}
 
@@ -201,16 +165,6 @@ async def bucle_procesos_automaticos(intervalo_segundos: int = 60) -> None:
         except Exception:
             logger.exception("Error en el procesamiento automático de ofertas")
         await asyncio.sleep(intervalo_segundos)
-
-
-def _calcular_expiracion_oferta(
-    fecha_cita: datetime, ahora: datetime | None = None
-) -> datetime | None:
-    ahora = ahora or datetime.now()
-    if fecha_cita <= ahora:
-        return None
-    limite_48h = ahora + timedelta(hours=HORAS_CONFIRMACION_OFERTA)
-    return min(limite_48h, fecha_cita)
 
 
 def _leer_secreto(nombre: str) -> str:
@@ -292,27 +246,13 @@ async def _generar_cupos_agenda(session: AsyncSession, agenda: models.Agenda_Med
     }
 
 
-async def _paciente_tiene_cita_activa(session: AsyncSession, id_paciente: int, fecha: date) -> bool:
-    query = (
-        select(func.count(models.Citas.id))
-        .select_from(models.Citas)
-        .join(models.Cupos, models.Citas.id_cupo == models.Cupos.id)
-        .where(
-            models.Citas.id_paciente == id_paciente,
-            models.Citas.estado.in_(ESTADOS_CITA_ACTIVOS),
-            models.Cupos.fecha_cupo == fecha,
-        )
-    )
-    return bool(await session.scalar(query))
-
-
 async def _crear_cita_para_cupo(
     session: AsyncSession,
     cupo: models.Cupos,
     id_paciente: int,
     motivo_consulta: str | None,
 ) -> models.Citas:
-    if await _paciente_tiene_cita_activa(session, id_paciente, cupo.fecha_cupo):
+    if await paciente_tiene_cita_activa(session, id_paciente, cupo.fecha_cupo):
         raise ErrorReglaNegocio("El paciente ya tiene una cita activa para esa fecha")
 
     cita = models.Citas(
@@ -330,7 +270,7 @@ async def _crear_cita_para_cupo(
     if paciente:
         usuario = await session.get(models.Usuarios, paciente.id_usuario)
         email = usuario.email if usuario else None
-    _crear_notificacion(
+    crear_notificacion(
         session,
         id_paciente=id_paciente,
         asunto="Cita médica agendada",
@@ -343,207 +283,6 @@ async def _crear_cita_para_cupo(
         email=email,
     )
     return cita
-
-
-async def _ofertar_cupo(session: AsyncSession, cupo: models.Cupos) -> dict[str, Any] | None:
-    if cupo.estado != EstadoCupo.DISPONIBLE.value:
-        return None
-
-    ahora = datetime.now()
-    fecha_cita = datetime.combine(cupo.fecha_cupo, cupo.hora_cupo)
-    fecha_expiracion = _calcular_expiracion_oferta(fecha_cita, ahora)
-    if fecha_expiracion is None:
-        return None
-
-    agenda = await session.get(models.Agenda_Medicas, cupo.id_agenda_medica)
-    if not agenda or agenda.estado != EstadoAgenda.ACTIVO.value:
-        return None
-
-    medico_cupo = await session.get(models.Medicos, agenda.id_medico)
-    if not medico_cupo:
-        return None
-    especialidad_cupo = medico_cupo.especialidad.strip().lower()
-
-    candidatos = (
-        await session.scalars(
-            select(models.Lista_Espera)
-            .join(
-                models.Medicos,
-                models.Lista_Espera.id_medico == models.Medicos.id,
-            )
-            .where(
-                models.Lista_Espera.estado == EstadoEspera.PENDIENTE.value,
-                func.lower(func.trim(models.Medicos.especialidad))
-                == especialidad_cupo,
-            )
-            .order_by(
-                models.Lista_Espera.fecha_solicitud.asc(),
-                models.Lista_Espera.id.asc(),
-            )
-            .with_for_update(of=models.Lista_Espera)
-        )
-    ).all()
-
-    for candidato in candidatos:
-        if await _paciente_tiene_cita_activa(session, candidato.id_paciente, cupo.fecha_cupo):
-            continue
-
-        candidato.estado = EstadoEspera.OFRECIDA.value
-        candidato.id_cupo_ofrecido = cupo.id
-        candidato.fecha_oferta = ahora
-        candidato.fecha_expiracion = fecha_expiracion
-        cupo.estado = EstadoCupo.RESERVADO.value
-
-        paciente = await session.get(models.Pacientes, candidato.id_paciente)
-        medico = await session.get(models.Medicos, agenda.id_medico)
-        await session.flush()
-
-        if paciente:
-            usuario = await session.get(models.Usuarios, paciente.id_usuario)
-            email = usuario.email if usuario else None
-            _crear_notificacion(
-                session,
-                id_paciente=candidato.id_paciente,
-                id_lista_espera=candidato.id,
-                asunto=(
-                    f"Cupo disponible de {medico.especialidad}"
-                    if medico
-                    else "Cupo disponible en lista de espera"
-                ),
-                mensaje=(
-                    f"Se liberó un cupo para el {cupo.fecha_cupo.isoformat()} "
-                    f"a las {cupo.hora_cupo.strftime('%H:%M')}. "
-                    f"Tienes plazo máximo hasta "
-                    f"{fecha_expiracion.strftime('%Y-%m-%d %H:%M')} para confirmarlo."
-                ),
-                tipo="oferta",
-                email=email,
-            )
-
-        return {
-            "id_lista_espera": candidato.id,
-            "id_paciente": candidato.id_paciente,
-            "paciente": f"{paciente.nombres} {paciente.apellidos}" if paciente else "",
-            "id_cupo": cupo.id,
-            "id_medico": agenda.id_medico,
-            "medico": f"{medico.apellidos} {medico.nombres}" if medico else "",
-            "fecha_cupo": cupo.fecha_cupo,
-            "hora_cupo": cupo.hora_cupo,
-            "fecha_expiracion": candidato.fecha_expiracion,
-        }
-
-    return None
-
-
-async def _buscar_cupos_disponibles(
-    session: AsyncSession,
-    id_medico: int | None = None,
-    limite: int = 20,
-) -> list[models.Cupos]:
-    ahora = datetime.now()
-    query = (
-        select(models.Cupos)
-        .join(
-            models.Agenda_Medicas,
-            models.Cupos.id_agenda_medica == models.Agenda_Medicas.id,
-        )
-        .join(
-            models.Medicos,
-            models.Agenda_Medicas.id_medico == models.Medicos.id,
-        )
-        .where(
-            models.Cupos.estado == EstadoCupo.DISPONIBLE.value,
-            models.Agenda_Medicas.estado == EstadoAgenda.ACTIVO.value,
-            or_(
-                models.Cupos.fecha_cupo > ahora.date(),
-                and_(
-                    models.Cupos.fecha_cupo == ahora.date(),
-                    models.Cupos.hora_cupo > ahora.time(),
-                ),
-            ),
-        )
-    )
-
-    if id_medico is not None:
-        medico = await session.get(models.Medicos, id_medico)
-        if not medico:
-            return []
-        especialidad = medico.especialidad.strip().lower()
-        query = query.where(
-            func.lower(func.trim(models.Medicos.especialidad)) == especialidad
-        )
-
-    query = (
-        query.order_by(
-            models.Cupos.fecha_cupo.asc(),
-            models.Cupos.hora_cupo.asc(),
-            models.Cupos.id.asc(),
-        )
-        .limit(limite)
-        .with_for_update(of=models.Cupos, skip_locked=True)
-    )
-    return list((await session.scalars(query)).all())
-
-
-async def _procesar_cupos_disponibles(
-    session: AsyncSession,
-    id_medico: int | None = None,
-    limite: int = 20,
-    id_entrada: int | None = None,
-) -> int:
-    pendientes = await session.scalar(
-        select(func.count(models.Lista_Espera.id)).where(
-            models.Lista_Espera.estado == EstadoEspera.PENDIENTE.value
-        )
-    )
-    if not pendientes:
-        return 0
-
-    ofertas = 0
-    for cupo in await _buscar_cupos_disponibles(session, id_medico, limite):
-        if await _ofertar_cupo(session, cupo):
-            ofertas += 1
-            pendientes -= 1
-            if id_entrada is not None:
-                entrada = await session.get(models.Lista_Espera, id_entrada)
-                if entrada and entrada.estado == EstadoEspera.OFRECIDA.value:
-                    break
-            if pendientes <= 0:
-                break
-
-    return ofertas
-
-
-async def _expirar_ofertas(session: AsyncSession) -> tuple[int, int]:
-    ahora = datetime.now()
-    entradas = (
-        await session.scalars(
-            select(models.Lista_Espera)
-            .where(
-                models.Lista_Espera.estado == EstadoEspera.OFRECIDA.value,
-                models.Lista_Espera.fecha_expiracion.is_not(None),
-                models.Lista_Espera.fecha_expiracion < ahora,
-            )
-            .with_for_update(skip_locked=True)
-        )
-    ).all()
-
-    expiradas = 0
-    nuevas = 0
-    for entrada in entradas:
-        entrada.estado = EstadoEspera.EXPIRADA.value
-        cupo = None
-        if entrada.id_cupo_ofrecido:
-            cupo = await session.get(
-                models.Cupos, entrada.id_cupo_ofrecido, with_for_update=True
-            )
-        if cupo and cupo.estado == EstadoCupo.RESERVADO.value:
-            cupo.estado = EstadoCupo.DISPONIBLE.value
-            if await _ofertar_cupo(session, cupo):
-                nuevas += 1
-        expiradas += 1
-
-    return expiradas, nuevas
 
 
 class UsuariosRepository:
@@ -1034,7 +773,7 @@ class CuposRepository:
         limite: int = 200,
     ) -> List[dict[str, Any]]:
         async with _transaccion(self.session):
-            await _expirar_ofertas(self.session)
+            await ReasignacionService(self.session).expirar_ofertas()
 
         hoy = date.today()
         ahora = datetime.now()
@@ -1141,7 +880,7 @@ class CitasRepository:
     async def crear_cita(self, data: CitaCreateSchema) -> models.Citas:
         try:
             async with _transaccion(self.session):
-                await _expirar_ofertas(self.session)
+                await ReasignacionService(self.session).expirar_ofertas()
 
                 cupo = await self.session.scalar(
                     select(models.Cupos)
@@ -1269,12 +1008,10 @@ class CitasRepository:
                     f"La cita no se puede cancelar porque está en estado {cita.estado}"
                 )
 
-            oferta = None
-            cupo = await self.session.get(models.Cupos, cita.id_cupo, with_for_update=True)
-            cita.estado = EstadoCita.CANCELADA.value
-            if cupo:
-                cupo.estado = EstadoCupo.DISPONIBLE.value
-                oferta = await _ofertar_cupo(self.session, cupo)
+            resultado = await ReasignacionService(
+                self.session
+            ).cancelar_cita(cita)
+            oferta = resultado.oferta
 
         await self.session.refresh(cita)
         return cita, oferta
@@ -1304,15 +1041,13 @@ class CitasRepository:
                     raise ErrorReglaNegocio(
                         f"La cita ya está cerrada con estado {cita.estado}"
                     )
-                cita.estado = nuevo_estado
-
                 if nuevo_estado == EstadoCita.NO_ASISTIO.value:
-                    cupo = await self.session.get(
-                        models.Cupos, cita.id_cupo, with_for_update=True
-                    )
-                    if cupo:
-                        cupo.estado = EstadoCupo.DISPONIBLE.value
-                        oferta = await _ofertar_cupo(self.session, cupo)
+                    resultado = await ReasignacionService(
+                        self.session
+                    ).registrar_no_asistencia(cita)
+                    oferta = resultado.oferta
+                else:
+                    cita.estado = nuevo_estado
             else:
                 raise ErrorReglaNegocio(f"Estado de cita no permitido: {nuevo_estado}")
 
@@ -1416,8 +1151,11 @@ class ListaEsperaRepository:
             self.session.add(entrada)
             await self.session.flush()
 
-            await _procesar_cupos_disponibles(
-                self.session, data.id_medico, id_entrada=entrada.id
+            await ReasignacionService(
+                self.session
+            ).procesar_cupos_disponibles(
+                data.id_medico,
+                id_entrada=entrada.id,
             )
 
         return entrada
@@ -1429,8 +1167,9 @@ class ListaEsperaRepository:
         id_paciente: int | None = None,
     ) -> List[dict[str, Any]]:
         async with _transaccion(self.session):
-            await _expirar_ofertas(self.session)
-            await _procesar_cupos_disponibles(self.session, id_medico)
+            servicio = ReasignacionService(self.session)
+            await servicio.expirar_ofertas()
+            await servicio.procesar_cupos_disponibles(id_medico)
 
         query = self._query_detalle()
         if id_medico:
@@ -1473,14 +1212,12 @@ class ListaEsperaRepository:
                 )
 
             if entrada.estado == EstadoEspera.OFRECIDA.value and entrada.id_cupo_ofrecido:
-                cupo = await self.session.get(
-                    models.Cupos, entrada.id_cupo_ofrecido, with_for_update=True
+                await ReasignacionService(self.session).liberar_oferta(
+                    entrada,
+                    EstadoEspera.CANCELADA.value,
                 )
-                if cupo and cupo.estado == EstadoCupo.RESERVADO.value:
-                    cupo.estado = EstadoCupo.DISPONIBLE.value
-                    await _ofertar_cupo(self.session, cupo)
-
-            entrada.estado = EstadoEspera.CANCELADA.value
+            else:
+                entrada.estado = EstadoEspera.CANCELADA.value
 
         return entrada
 
@@ -1508,10 +1245,10 @@ class ListaEsperaRepository:
             )
 
             if vencida:
-                entrada.estado = EstadoEspera.EXPIRADA.value
-                if cupo and cupo.estado == EstadoCupo.RESERVADO.value:
-                    cupo.estado = EstadoCupo.DISPONIBLE.value
-                    await _ofertar_cupo(self.session, cupo)
+                await ReasignacionService(self.session).liberar_oferta(
+                    entrada,
+                    EstadoEspera.EXPIRADA.value,
+                )
                 error = ErrorReglaNegocio("La oferta expiró y fue reasignada")
             elif not cupo:
                 raise ErrorNoEncontrado("El cupo ofrecido ya no existe")
@@ -1541,19 +1278,18 @@ class ListaEsperaRepository:
             if entrada.estado != EstadoEspera.OFRECIDA.value or not entrada.id_cupo_ofrecido:
                 raise ErrorReglaNegocio("La solicitud no tiene una oferta activa")
 
-            cupo = await self.session.get(
-                models.Cupos, entrada.id_cupo_ofrecido, with_for_update=True
+            await ReasignacionService(self.session).liberar_oferta(
+                entrada,
+                EstadoEspera.RECHAZADA.value,
             )
-            entrada.estado = EstadoEspera.RECHAZADA.value
-            if cupo and cupo.estado == EstadoCupo.RESERVADO.value:
-                cupo.estado = EstadoCupo.DISPONIBLE.value
-                await _ofertar_cupo(self.session, cupo)
 
         return entrada
 
     async def procesar_expiradas(self) -> dict[str, int]:
         async with _transaccion(self.session):
-            expiradas, nuevas = await _expirar_ofertas(self.session)
+            expiradas, nuevas = await ReasignacionService(
+                self.session
+            ).expirar_ofertas()
         return {"ofertas_expiradas": expiradas, "nuevas_ofertas": nuevas}
 
 
